@@ -73,10 +73,17 @@ def configure(function, region, api_id, expected_account):
     })
     aws("lambda", "wait", "function-updated-v2", "--function-name", function, "--region", region)
     concurrency = aws("lambda", "get-function-concurrency", "--function-name", function, "--region", region)
-    previous_limit = concurrency.get("ReservedConcurrentExecutions", 2)
-    # Preserve a deliberate zero or a lower existing ceiling.
-    aws("lambda", "put-function-concurrency", "--function-name", function,
-        "--reserved-concurrent-executions", str(min(previous_limit, 2)), "--region", region)
+    previous_limit = concurrency.get("ReservedConcurrentExecutions")
+    reserved_limit = min(previous_limit, 2) if previous_limit is not None else 2
+    limits = aws("lambda", "get-account-settings", "--region", region)["AccountLimit"]
+    # AWS requires 100 unreserved slots. Small accounts cannot add a reservation.
+    can_reserve = previous_limit is not None or limits.get("UnreservedConcurrentExecutions", 0) >= 102
+    if can_reserve:
+        # Preserve a deliberate zero or a lower existing ceiling.
+        aws("lambda", "put-function-concurrency", "--function-name", function,
+            "--reserved-concurrent-executions", str(reserved_limit), "--region", region)
+    else:
+        reserved_limit = None
     stage = aws("apigatewayv2", "get-stage", "--api-id", api_id, "--stage-name", "$default", "--region", region)
     routes = dict(stage.get("RouteSettings", {}))
     settings = dict(routes.get("POST /atc", {}))
@@ -85,7 +92,8 @@ def configure(function, region, api_id, expected_account):
     routes["POST /atc"] = settings
     aws("apigatewayv2", "update-stage", "--region", region, payload={"ApiId": api_id, "StageName": "$default", "RouteSettings": routes})
     return {"function": function, "usage_table": table, "shared_quotas_configured": True,
-            "reserved_concurrency": min(previous_limit, 2), "route_settings": settings}
+            "reserved_concurrency": reserved_limit, "route_settings": settings,
+            "concurrency_note": "Account quota prevents a reservation" if reserved_limit is None else "Existing lower ceiling preserved"}
 
 
 if __name__ == "__main__":
