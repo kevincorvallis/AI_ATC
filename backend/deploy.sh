@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
 echo "========================================="
 echo "AI ATC Training System - AWS Deployment"
@@ -13,13 +13,14 @@ if [ -f ../.env ]; then
     echo "✓ Loaded environment variables from .env"
 else
     echo "Warning: .env file not found. Using default values."
-    LAMBDA_FUNCTION_NAME=${LAMBDA_FUNCTION_NAME:-"ai-atc-function"}
-    API_GATEWAY_NAME=${API_GATEWAY_NAME:-"ai-atc-api"}
-    AWS_REGION=${AWS_REGION:-"us-east-1"}
 fi
 
+LAMBDA_FUNCTION_NAME=${LAMBDA_FUNCTION_NAME:-"ai-atc-function"}
+API_GATEWAY_NAME=${API_GATEWAY_NAME:-"ai-atc-api"}
+AWS_REGION=${AWS_REGION:-"us-east-1"}
+
 # Check if OpenAI API key is set
-if [ -z "$OPENAI_API_KEY" ]; then
+if [ -z "${OPENAI_API_KEY:-}" ]; then
     echo "❌ Error: OPENAI_API_KEY not set in .env file"
     exit 1
 fi
@@ -31,16 +32,42 @@ echo "  API Gateway:   $API_GATEWAY_NAME"
 echo "  AWS Region:    $AWS_REGION"
 echo ""
 
+# Refuse deployment into an unintended AWS account.
+: "${EXPECTED_AWS_ACCOUNT:?Set EXPECTED_AWS_ACCOUNT to your personal AWS account ID}"
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+if [ "$ACCOUNT_ID" != "$EXPECTED_AWS_ACCOUNT" ]; then
+    echo "The AWS account does not match EXPECTED_AWS_ACCOUNT" >&2
+    exit 1
+fi
+export OPENAI_API_KEY
+LAMBDA_ENV_FILE=$(mktemp)
+chmod 600 "$LAMBDA_ENV_FILE"
+trap 'rm -f "$LAMBDA_ENV_FILE"' EXIT
+python3 - "$LAMBDA_ENV_FILE" <<'ENV_PY'
+import json, os, sys
+with open(sys.argv[1], "w") as target:
+    json.dump({"Variables": {"OPENAI_API_KEY": os.environ["OPENAI_API_KEY"]}}, target)
+ENV_PY
+LAMBDA_RUNTIME=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION_NAME" --region "$AWS_REGION" --query Runtime --output text 2>/dev/null || true)
+LAMBDA_RUNTIME=${LAMBDA_RUNTIME:-python3.11}
+LAMBDA_ARCH=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION_NAME" --region "$AWS_REGION" --query 'Architectures[0]' --output text 2>/dev/null || true)
+case "${LAMBDA_ARCH:-x86_64}" in
+    x86_64) WHEEL_PLATFORM=manylinux2014_x86_64 ;;
+    arm64) WHEEL_PLATFORM=manylinux2014_aarch64 ;;
+    *) echo "Unsupported Lambda architecture" >&2; exit 1 ;;
+esac
+
 # Create deployment package
 echo "📦 Creating deployment package..."
 rm -rf package lambda_package.zip
 mkdir package
 
 # Install dependencies
-pip3 install -r requirements.txt -t package/ --quiet
+python3 -m pip install --require-hashes -r requirements.txt -t package/ --quiet \
+    --platform "$WHEEL_PLATFORM" --implementation cp --python-version "${LAMBDA_RUNTIME#python}" --only-binary=:all:
 
 # Copy Lambda function
-cp lambda_function.py package/
+cp lambda_function.py request_security.py package/
 
 # Create zip file
 cd package
@@ -52,7 +79,7 @@ echo "✓ Deployment package created"
 # Check if Lambda function exists
 echo ""
 echo "🔍 Checking if Lambda function exists..."
-if aws lambda get-function --function-name $LAMBDA_FUNCTION_NAME --region $AWS_REGION 2>/dev/null; then
+if aws lambda get-function --function-name "$LAMBDA_FUNCTION_NAME" --region "$AWS_REGION" --query Configuration.FunctionArn --output text >/dev/null 2>&1; then
     echo "✓ Function exists, updating code..."
     
     # Update function code
@@ -61,11 +88,8 @@ if aws lambda get-function --function-name $LAMBDA_FUNCTION_NAME --region $AWS_R
         --zip-file fileb://lambda_package.zip \
         --region $AWS_REGION > /dev/null
     
-    # Update environment variables
-    aws lambda update-function-configuration \
-        --function-name $LAMBDA_FUNCTION_NAME \
-        --environment "Variables={OPENAI_API_KEY=$OPENAI_API_KEY}" \
-        --region $AWS_REGION > /dev/null
+    # Keep existing secrets and quota settings. Rotate provider keys separately.
+    aws lambda wait function-updated-v2 --function-name "$LAMBDA_FUNCTION_NAME" --region "$AWS_REGION"
     
     echo "✓ Lambda function updated"
 else
@@ -119,13 +143,13 @@ TRUST_EOF
     # Create Lambda function
     aws lambda create-function \
         --function-name $LAMBDA_FUNCTION_NAME \
-        --runtime python3.11 \
+        --runtime "$LAMBDA_RUNTIME" \
         --role $ROLE_ARN \
         --handler lambda_function.lambda_handler \
         --zip-file fileb://lambda_package.zip \
         --timeout 30 \
         --memory-size 256 \
-        --environment "Variables={OPENAI_API_KEY=$OPENAI_API_KEY}" \
+        --environment "file://$LAMBDA_ENV_FILE" \
         --region $AWS_REGION > /dev/null
     
     echo "✓ Lambda function created"
@@ -205,6 +229,10 @@ aws lambda add-permission \
     --principal apigateway.amazonaws.com \
     --source-arn "arn:aws:execute-api:${AWS_REGION}:${ACCOUNT_ID}:${API_ID}/*/*" \
     --region $AWS_REGION 2>/dev/null || echo "✓ Lambda permission already exists"
+
+# Provision persistent usage controls and route throttling before accepting traffic.
+python3 configure_security.py --function "$LAMBDA_FUNCTION_NAME" --region "$AWS_REGION" \
+    --api-id "$API_ID" --expected-account "$ACCOUNT_ID"
 
 # Get API endpoint
 API_ENDPOINT=$(aws apigatewayv2 get-api --api-id $API_ID --region $AWS_REGION --query 'ApiEndpoint' --output text)

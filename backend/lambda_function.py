@@ -4,6 +4,7 @@ import boto3
 import urllib.request
 import urllib.error
 from openai import OpenAI
+from request_security import RequestError, parse_request, reserve_usage
 
 # Initialize OpenAI client with validation
 OPENAI_API_KEY = os.environ.get('OPENAI_API_KEY')
@@ -34,7 +35,7 @@ def get_cors_headers(event=None):
 
     if event:
         # Try to get origin from request headers
-        headers = event.get('headers', {})
+        headers = event.get('headers') or {}
         request_origin = headers.get('origin') or headers.get('Origin', '')
 
         # Only set origin if it's in the whitelist
@@ -265,10 +266,10 @@ def get_atc_response(scenario, conversation_history, pilot_message, custom_syste
         }
 
     except Exception as e:
-        print(f"Error calling OpenAI API: {str(e)}")
+        print("OpenAI request failed: " + type(e).__name__)
         return {
             'success': False,
-            'error': str(e),
+            'error': 'The upstream service is unavailable',
             'atc_response': "Radio temporarily out of service. Please try again.",
             'has_feedback': False
         }
@@ -336,10 +337,10 @@ IMPORTANT:
         }
 
     except Exception as e:
-        print(f"Error generating custom scenario: {str(e)}")
+        print("Scenario request failed: " + type(e).__name__)
         return {
             'success': False,
-            'error': str(e)
+            'error': 'The upstream service is unavailable'
         }
 
 def get_airport_charts(icao_code):
@@ -430,135 +431,34 @@ def get_airport_charts(icao_code):
         print(f"Error getting airport charts: {str(e)}")
         return {
             'success': False,
-            'error': str(e)
+            'error': 'The upstream service is unavailable'
         }
 
 def lambda_handler(event, context):
-    """
-    AWS Lambda handler function
-    """
+    headers = get_cors_headers(event)
+    def respond(status, result, retry_after=None):
+        output_headers = dict(headers)
+        if retry_after is not None:
+            output_headers['Retry-After'] = str(retry_after)
+        return {'statusCode': status, 'headers': output_headers, 'body': json.dumps(result)}
+
+    method = event.get('requestContext', {}).get('http', {}).get('method') or event.get('httpMethod', 'POST')
+    if method == 'OPTIONS':
+        return respond(204, {})
+    if method != 'POST':
+        return respond(405, {'success': False, 'error': 'Method not allowed'})
     try:
-        # Parse request body with error handling
-        try:
-            body = json.loads(event.get('body', '{}'))
-        except json.JSONDecodeError as e:
-            print(f"JSON parsing error: {str(e)}")
-            return {
-                'statusCode': 400,
-                'headers': get_cors_headers(event),
-                'body': json.dumps({
-                    'success': False,
-                    'error': 'Invalid JSON in request body'
-                })
-            }
-
-        # Check if this is a scenario generation request
-        if body.get('action') == 'generate_scenario':
-            user_prompt = body.get('prompt', '')
-            if not user_prompt:
-                return {
-                    'statusCode': 400,
-                    'headers': get_cors_headers(event),
-                    'body': json.dumps({
-                        'success': False,
-                        'error': 'No prompt provided'
-                    })
-                }
-
-            result = generate_custom_scenario(user_prompt)
-
-            return {
-                'statusCode': 200,
-                'headers': get_cors_headers(event),
-                'body': json.dumps(result)
-            }
-
-        # Check if this is a chart request
-        if body.get('action') == 'get_charts':
-            airport_code = body.get('airport', '')
-            if not airport_code:
-                return {
-                    'statusCode': 400,
-                    'headers': get_cors_headers(event),
-                    'body': json.dumps({
-                        'success': False,
-                        'error': 'No airport code provided'
-                    })
-                }
-
-            result = get_airport_charts(airport_code)
-
-            return {
-                'statusCode': 200,
-                'headers': get_cors_headers(event),
-                'body': json.dumps(result)
-            }
-
-        # Otherwise, handle normal ATC response
-        scenario = body.get('scenario', 'pattern_work')
-        pilot_message = body.get('message', '')
-        conversation_history = body.get('history', [])
-        custom_system_prompt = body.get('customSystemPrompt', None)  # Support for custom scenarios
-
-        # Validate input types and lengths
-        if not pilot_message:
-            return {
-                'statusCode': 400,
-                'headers': get_cors_headers(event),
-                'body': json.dumps({
-                    'success': False,
-                    'error': 'No message provided'
-                })
-            }
-
-        if not isinstance(pilot_message, str):
-            return {
-                'statusCode': 400,
-                'headers': get_cors_headers(event),
-                'body': json.dumps({
-                    'success': False,
-                    'error': 'Message must be a string'
-                })
-            }
-
-        if len(pilot_message) > 500:
-            return {
-                'statusCode': 400,
-                'headers': get_cors_headers(event),
-                'body': json.dumps({
-                    'success': False,
-                    'error': 'Message too long (max 500 characters)'
-                })
-            }
-
-        if not isinstance(conversation_history, list):
-            conversation_history = []
-
-        if len(conversation_history) > 100:
-            conversation_history = conversation_history[-100:]  # Limit history
-
-        # Validate scenario is one of the expected values
-        valid_scenarios = ['pattern_work', 'ground_operations', 'flight_following', 'emergency']
-        if scenario not in valid_scenarios:
-            scenario = 'pattern_work'  # Default fallback
-
-        # Get ATC response (with optional custom system prompt)
-        result = get_atc_response(scenario, conversation_history, pilot_message, custom_system_prompt)
-
-        # Return response
-        return {
-            'statusCode': 200,
-            'headers': get_cors_headers(event),
-            'body': json.dumps(result)
-        }
-
-    except Exception as e:
-        print(f"Lambda handler error: {str(e)}")
-        return {
-            'statusCode': 500,
-            'headers': get_cors_headers(event),
-            'body': json.dumps({
-                'success': False,
-                'error': 'Internal server error'
-            })
-        }
+        action, body = parse_request(event)
+        reserve_usage(event)
+        if action == 'generate_scenario':
+            result = generate_custom_scenario(body['prompt'])
+        elif action == 'get_charts':
+            result = get_airport_charts(body['airport'])
+        else:
+            result = get_atc_response(body['scenario'], body['history'], body['message'], body['customSystemPrompt'])
+        return respond(200 if result.get('success') else 502, result)
+    except RequestError as exc:
+        return respond(exc.status, {'success': False, 'error': str(exc)}, exc.retry_after)
+    except Exception as exc:
+        print('Request failed: ' + type(exc).__name__)
+        return respond(500, {'success': False, 'error': 'Internal server error'})
