@@ -16,10 +16,7 @@ node_modules/
 .gitignore
 
 # Documentation (optional)
-QUICKSTART.md
 DEPLOYMENT.md
-VERCEL_DEPLOY.md
-NEXT_STEPS.md
 
 # Build artifacts
 *.pyc
